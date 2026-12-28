@@ -3088,7 +3088,7 @@ function tops(){
   const val=u=>tab==='rp'?`${rname(u.rp)} · ${u.rp}`:u[tab];
   $('top-list').innerHTML=Array.from({length:100},(_,i)=>{const u=list[i];return u?`<li class="${u.me?'me':''}"><b>${i+1}</b><i class="${u.online?'on':''}"></i><span data-i="${i}" style="cursor:pointer">${DV.nickHtml(u)}</span><em>${val(u)}</em></li>`:`<li class="no"><b>${i+1}</b><i></i><span>—</span></li>`}).join('');
 }
-const S=Object.assign({blur:.04,soft:true,atm:true,bloom:true,vol:true,pbr:true,hit:false,mega:false,music:.35,showFps:false,fpsCap:60,autoOpt:false,powerOpt:false,mic:true,liteMode:false},(()=>{try{return JSON.parse(localStorage.getItem('dz.gfx2'))}catch(e){}})());
+const S=Object.assign({blur:.04,soft:true,atm:true,bloom:true,vol:true,pbr:true,hit:false,mega:false,music:.35,showFps:false,fpsCap:60,autoOpt:false,powerOpt:false,mic:true,liteMode:false,e14:false},(()=>{try{return JSON.parse(localStorage.getItem('dz.gfx2'))}catch(e){}})());
 $('tabs').insertAdjacentHTML('beforeend','<button data-v="top">Топи</button>');
 $('drawer').insertAdjacentHTML('beforeend',`<section id="top-p"><div id="top-k"><button data-k="rp">Ранг</button><button data-k="kills">Кіли</button><button data-k="wins">Перемоги</button></div><ol id="top-list"></ol></section>`);
 $('opts-p').insertAdjacentHTML('afterbegin',`<label>Розмиття руху<input type="range" id="g-blur" min="0" max="1" step="0.05"></label><label><input type="checkbox" id="g-soft"> GPU-частинки</label><label><input type="checkbox" id="g-atm"> Атмосферне розсіювання</label>`);
@@ -3181,12 +3181,17 @@ function setup(){
 const size=new THREE.Vector2(),_sunDir=V3(.55,.75,.35).normalize(),_sv=V3(),_wd=V3();let fog;
 Game.render=function(dt){
   const r=this.renderer,cam=this.camera,sc=this.scene;
+  if(S.mega||S.liteMode){
+    if(G.player)Player.render(cam,dt);
+    r.clear();r.render(sc,cam);
+    if(G.player&&G.player.alive){r.clearDepth();r.render(Player.scene,Player.camera)}
+    return;
+  }
   if(!quad)setup();
   if(G.player)Player.render(cam,dt);
   r.getDrawingBufferSize(size);if(rt.width!==size.x||rt.height!==size.y)rt.setSize(size.x,size.y);
   pts.visible=S.soft;pts.material.uniforms.H.value=size.y*.7;pts.material.uniforms.time.value=G.time||0;if(dirty){for(const a of Object.values(AT))a.needsUpdate=true;dirty=false}
   fog=fog||[sc.fog.near,sc.fog.far];sc.fog.near=S.atm?1e4:fog[0];sc.fog.far=S.atm?2e4:fog[1];skyU.atm.value=S.atm?1:0;
-  if(S.mega){pts.visible=S.soft;r.clear();r.render(sc,cam);if(G.player&&G.player.alive){r.clearDepth();r.render(Player.scene,Player.camera)}return}
   r.setRenderTarget(rt);r.clear();r.render(sc,cam);r.setRenderTarget(null);
   const u=quad.material.uniforms,yaw=cam.rotation.y,pitch=cam.rotation.x,live=G.running&&dt>0?S.blur:0;
   u.blur.value.set(clamp(-(yaw-py)*live*.6,-.05,.05),clamp((pitch-pp)*live*.6,-.05,.05));py=yaw;pp=pitch;
@@ -3326,7 +3331,14 @@ function sweep(){
 let shadowTick=0;
 function freezeStatic(){if(!Game.ready||!World.meshes)return;for(const m of World.meshes){m.matrixAutoUpdate=false;m.updateMatrix()}}
 const _startOpt=Game.start;Game.start=function(...a){const r=_startOpt.apply(this,a);setTimeout(()=>{sweep();freezeStatic();if(Game.renderer)Game.renderer.shadowMap.needsUpdate=true},50);return r};
-function ratio(){if(!Game.ready)return;Game.renderer.setPixelRatio(S.mega?.7:Math.min(devicePixelRatio,1.5));Game.resize()}
+function ratio(){
+  if(!Game.ready||!Game.renderer)return;
+  const pr=S.mega?0.55:S.liteMode?0.72:Math.min(devicePixelRatio,1.5);
+  Game.renderer.setPixelRatio(pr);
+  Game.renderer.shadowMap.enabled=!(S.mega||S.liteMode);
+  Game.scene.environment=(S.mega||S.liteMode)?null:Game.envMap;
+  Game.resize();
+}
 const wait=setInterval(()=>{if(Game.ready){clearInterval(wait);ratio();sweep();freezeStatic();Game.renderer.shadowMap.autoUpdate=false;Game.renderer.shadowMap.needsUpdate=true}},200);
 
 /* музика: тихі повільні акорди замість вітру */
@@ -3387,11 +3399,11 @@ function detectDevice(){
   }catch(e){}
   const g=gpu.toLowerCase();
   const sw=/swiftshader|llvmpipe|software|basic render/.test(g);
-  const weak=/intel.*(hd|uhd|celeron|pentium)|mali-[4gt]|adreno\s*[2345]|powervr/.test(g);
-  const mid=/iris|vega|radeon\s*graphics|mx\d|gtx\s*(7|9|10)|mali-g[567]|adreno\s*6|apple\s*m1/.test(g);
+  const weak=/intel.*(hd|uhd|celeron|pentium)|mali-[4gt]|mali-g3|mali-g5[127]|adreno\s*[2345]|powervr|unisoc|spreadtrum/.test(g);
+  const mid=/iris|vega|radeon\s*graphics|mx\d|gtx\s*(7|9|10)|mali-g[67][89]?|adreno\s*6|apple\s*m1/.test(g);
   const high=/rtx\s*[2345]|rx\s*[6789]|gtx\s*16|apple\s*m[234]/.test(g);
   let tier=2; // 0 дуже слабкий, 1 слабкий, 2 середній, 3 потужний, 4 дуже потужний
-  if(sw)tier=0;
+  if(sw||(os==='Android'&&(mem<=2||/mali-g57|mali-g52|mali-g31|powervr|unisoc/.test(g))))tier=0;
   else if(high&&cores>=6&&mem>=8)tier=4;
   else if(high||(/gtx|rx\s*5|apple/.test(g)&&cores>=6))tier=3;
   else if(weak||cores<=2||mem<=2||os==='Android'||os==='iOS')tier=cores<=4||weak?1:2;
@@ -3412,7 +3424,7 @@ function applyAutoOpt(){
   const d=detectDevice();
   const info=$('z-auto-info');
   if(!S.autoOpt){if(info)info.textContent='';return}
-  if(d.tier===0)Object.assign(S,{mega:true,pbr:false,bloom:false,vol:false,atm:false,soft:false,blur:0,fpsCap:30});
+  if(d.tier===0)Object.assign(S,{mega:true,liteMode:true,powerOpt:true,pbr:false,bloom:false,vol:false,atm:false,soft:false,blur:0,fpsCap:30});
   else if(d.tier===1)Object.assign(S,{mega:false,powerOpt:true,pbr:true,bloom:false,vol:false,atm:false,soft:false,blur:0,fpsCap:50});
   else if(d.tier===2)Object.assign(S,{mega:false,pbr:true,bloom:false,vol:true,atm:true,soft:true,blur:0.02,fpsCap:60});
   else if(d.tier===3)Object.assign(S,{mega:false,pbr:true,bloom:true,vol:true,atm:true,soft:true,blur:0.04,fpsCap:60});
@@ -4333,7 +4345,9 @@ body.lite-mode #menu{background:linear-gradient(160deg,#121c2d,#090e17 65%)!impo
 </style>`);
 
 // Галочка «Забрати зайві деталі» у звичайних налаштуваннях
-$('opts-p').insertAdjacentHTML('afterbegin','<label><span><input type="checkbox" id="z-lite"> Забрати зайві деталі (для слабких телефонів)</span></label>');
+$('opts-p').insertAdjacentHTML('afterbegin',
+  '<button id="z-e14" type="button" style="width:100%;margin:0 0 8px;padding:10px;border:1px solid #3ff0d0;border-radius:6px;background:#102530;color:#3ff0d0;font-weight:800;cursor:pointer">Режим Moto e14: вимк</button>'+
+  '<label><span><input type="checkbox" id="z-lite"> Забрати зайві деталі (для слабких телефонів)</span></label>');
 
 function applyLite(){
   document.body.classList.toggle('lite-mode',!!S.liteMode);
@@ -4351,12 +4365,18 @@ function applyLite(){
   if($('z-fpscap'))$('z-fpscap').value=String(S.fpsCap);
   DZsave();
   if(Game.ready&&Game.renderer){
-    Game.renderer.setPixelRatio(S.liteMode?Math.min(1,devicePixelRatio):S.mega?0.7:Math.min(devicePixelRatio,1.5));
+    const low=!!(S.liteMode||S.mega);
+    Game.renderer.setPixelRatio(S.mega?0.55:S.liteMode?0.72:Math.min(devicePixelRatio,1.5));
+    Game.renderer.shadowMap.enabled=!low;
+    Game.scene.environment=low?null:Game.envMap;
     Game.resize();
-    Game.renderer.shadowMap.needsUpdate=true;
+    if(!low)Game.renderer.shadowMap.needsUpdate=true;
   }
 }
 $('z-lite').onchange=()=>{S.liteMode=$('z-lite').checked;applyLite()};
+// У полегшеному режимі взагалі не рендеримо фонову 3D-карту поки гравець у меню (0% GPU в меню!)
+const _gr20=Game.render;
+Game.render=function(dt){if((S.liteMode||S.mega)&&!G.running&&!this.paused)return;return _gr20.call(this,dt)};
 if(S.liteMode){applyLite();const _lw=setInterval(()=>{if(Game.ready){clearInterval(_lw);applyLite()}},250)}
 
 // Стартове віконце оптимізації ДО створення профілю (особливо важливо для слабких Android)
@@ -4386,7 +4406,59 @@ if(!localStorage.getItem(KEY_PRE)&&!localStorage.getItem('dvir.profile')){
     pre.remove();
   };
 }
-})();
-</script>
+
+/* Окрема кнопка «Режим Moto e14» для стабільних 25–30 FPS у матчі (дорогих ПК не зачіпає) */
+const _e14Orig={far:null,fNear:null,fFar:null};
+function applyE14(){
+  const b=$('z-e14');
+  if(b){
+    b.textContent='Режим Moto e14: '+(S.e14?'УВІМК (25–30 FPS)':'вимк');
+    b.style.background=S.e14?'#146c3c':'#102530';
+    b.style.borderColor=S.e14?'#4dff9a':'#3ff0d0';
+    b.style.color=S.e14?'#fff':'#3ff0d0';
+  }
+  if(S.e14){
+    Object.assign(S,{mega:true,liteMode:true,powerOpt:true,pbr:false,bloom:false,vol:false,atm:false,soft:false,blur:0,fpsCap:30});
+    document.body.classList.add('lite-mode');
+    if(Game.ready&&Game.renderer){
+      if(_e14Orig.far===null){
+        _e14Orig.far=Game.camera.far;
+        _e14Orig.fNear=Game.scene.fog?.near??35;
+        _e14Orig.fFar=Game.scene.fog?.far??110;
+      }
+      Game.renderer.setPixelRatio(0.5);
+      Game.renderer.shadowMap.enabled=false;
+      Game.scene.environment=null;
+      Game.camera.far=75;Game.camera.updateProjectionMatrix();
+      if(Game.scene.fog){Game.scene.fog.near=18;Game.scene.fog.far=68}
+      Game.resize();
+      // Спростити матеріали для single-core Mali-G57 (без PBR BRDF)
+      Game.scene.traverse(o=>{
+        if(o.isInstancedMesh)o.visible=false;
+        if(o.isMesh&&o.material&&o.material.isMeshStandardMaterial&&!o.userData._e14m){
+          o.userData._e14m=o.material;
+          o.material=new THREE.MeshLambertMaterial({color:o.material.color,map:o.material.map,emissive:o.material.emissive,emissiveIntensity:o.material.emissiveIntensity,transparent:o.material.transparent,opacity:o.material.opacity,side:o.material.side});
+        }
+      });
+    }
+  }else if(Game.ready&&Game.renderer&&_e14Orig.far!==null){
+    Game.camera.far=_e14Orig.far;Game.camera.updateProjectionMatrix();
+    if(Game.scene.fog){Game.scene.fog.near=_e14Orig.fNear;Game.scene.fog.far=_e14Orig.fFar}
+    Game.scene.traverse(o=>{
+      if(o.isInstancedMesh)o.visible=!S.mega;
+      if(o.userData._e14m){o.material=o.userData._e14m;delete o.userData._e14m}
+    });
+    _e14Orig.far=null;
+    applyLite();
+  }
+  DZsave();
+}
+if(S.e14===undefined)S.e14=false;
+$('z-e14').onclick=()=>{S.e14=!S.e14;applyE14()};
+if(S.e14){const _ew=setInterval(()=>{if(Game.ready){clearInterval(_ew);applyE14()}},250)}
+const _st20=Game.start;
+Game.start=function(...a){const r=_st20.apply(this,a);if(S.e14)setTimeout(applyE14,120);return r};
+applyE14();
+})();</script>
 </body>
 </html>
