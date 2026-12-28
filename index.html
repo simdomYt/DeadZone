@@ -4056,7 +4056,7 @@ Game.showMenu=function(...a){if(G.over)cleanWorld();return _showMenu.apply(this,
 })();
 </script>
 <script>
-/* ===== 19_voice.js — голосовий чат у матчі через Firebase RTDB ===== */
+/* ===== 19_voice.js — голосовий чат через Firebase RTDB (Web Audio PCM, працює на iPhone/Android/ПК) + плавне приглушення звуків гри ===== */
 (()=>{
 const S=DZS;
 if(S.mic===undefined)S.mic=true;
@@ -4070,16 +4070,59 @@ $('z-mic').onchange=()=>{S.mic=$('z-mic').checked;DZsave();if(!S.mic)stopMic();s
 const btn=document.createElement('button');
 btn.id='mic-btn';
 btn.type='button';
-btn.style.cssText='position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:45;display:none;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;border:1px solid #ffffff30;background:#101824cc;color:#dde7f2;font:700 12px/1 system-ui,sans-serif;cursor:pointer;backdrop-filter:blur(6px);transition:background .15s,border-color .15s,transform .1s';
+btn.style.cssText='position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:45;display:none;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;border:1px solid #ffffff30;background:#101824cc;color:#dde7f2;font:700 12px/1 system-ui,sans-serif;cursor:pointer;backdrop-filter:blur(6px);transition:background .15s,border-color .15s';
 btn.title='Мікрофон (клавіша V)';
 document.body.appendChild(btn);
 
-let on=false,stream=null,rec=null,timer=null,listenRef=null,lastSeen={};
+const TARGET_SR=8000;
+const CHUNK_SAMPLES=2800; // ~0.35 с на 8 kHz (≈ 7.5 KB у base64)
+let on=false,stream=null,srcNode=null,procNode=null,listenRef=null;
+let lastSeen={},outBuf=[],duckTimer=null,speakingName='',localLevel=0;
+let playQ={},voiceBus=null,voiceHP=null;
+
+function ensureVoiceBus(){
+  const ctx=Audio3D.ctx;if(!ctx)return null;
+  if(ctx.state==='suspended')ctx.resume().catch(()=>{});
+  if(!voiceBus){
+    voiceHP=ctx.createBiquadFilter();voiceHP.type='highpass';voiceHP.frequency.value=160;
+    voiceBus=ctx.createGain();voiceBus.gain.value=1.55;
+    voiceHP.connect(voiceBus);voiceBus.connect(ctx.destination);
+  }
+  return ctx;
+}
+
+// Плавне приглушення пострілів/звуків гри, коли хтось говорить
+function duckGame(active){
+  const ctx=Audio3D.ctx,m=Audio3D.master;
+  if(!ctx||!m)return;
+  const base=Audio3D.volume??0.8;
+  const target=active?base*0.3:base;
+  try{m.gain.setTargetAtTime(target,ctx.currentTime,active?0.06:0.22)}catch(e){m.gain.value=target}
+  if(duckTimer){clearTimeout(duckTimer);duckTimer=null}
+  if(active){
+    duckTimer=setTimeout(()=>{
+      speakingName='';
+      duckGame(false);
+      renderBtn();
+    },750);
+  }
+}
 
 function renderBtn(){
-  btn.textContent=on?'🎙️ Мікрофон: УВІМК':'🔇 Мікрофон: ВИМК';
-  btn.style.background=on?'#177a42e6':'#101824cc';
-  btn.style.borderColor=on?'#4dff9a':'#ffffff30';
+  if(speakingName){
+    btn.textContent=`🔊 ${speakingName} · ${on?'🎙️ УВІМК':'🔇 ВИМК'}`;
+    btn.style.background='#1c5f8ae8';
+    btn.style.borderColor='#4de0ff';
+  }else if(on){
+    const dot=localLevel>0.03?'● ':'';
+    btn.textContent=`${dot}🎙️ Мікрофон: УВІМК`;
+    btn.style.background=localLevel>0.03?'#1c9e52ee':'#177a42e6';
+    btn.style.borderColor='#4dff9a';
+  }else{
+    btn.textContent='🔇 Мікрофон: ВИМК';
+    btn.style.background='#101824cc';
+    btn.style.borderColor='#ffffff30';
+  }
 }
 function syncBtn(){
   const show=!!(S.mic&&G.running&&!G.over);
@@ -4088,26 +4131,60 @@ function syncBtn(){
   renderBtn();
 }
 
+function f32ToB64I16(arr){
+  const len=arr.length,buf=new Uint8Array(len*2),dv=new DataView(buf.buffer);
+  for(let i=0;i<len;i++){
+    const s=Math.max(-1,Math.min(1,arr[i]));
+    dv.setInt16(i*2,s<0?s*0x8000:s*0x7fff,true);
+  }
+  let bin='';
+  for(let i=0;i<buf.length;i++)bin+=String.fromCharCode(buf[i]);
+  return btoa(bin);
+}
+function b64I16ToF32(b64){
+  const bin=atob(b64),len=bin.length>>1,out=new Float32Array(len);
+  const bytes=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+  const dv=new DataView(bytes.buffer);
+  for(let i=0;i<len;i++)out[i]=dv.getInt16(i*2,true)/0x8000;
+  return out;
+}
+
 function attachRx(){
   if(listenRef||!DV.db||!DV.net||!DV.net.room||!DV.P)return;
   const me=DV.P.id;
   listenRef=DV.db.ref(`rooms/${DV.net.room}/v`);
-  listenRef.on('child_changed',s=>playChunk(s.key,s.val(),me));
-  listenRef.on('child_added',s=>playChunk(s.key,s.val(),me));
+  listenRef.on('child_changed',s=>onChunk(s.key,s.val(),me));
+  listenRef.on('child_added',s=>onChunk(s.key,s.val(),me));
 }
 function detachRx(){
   if(listenRef){try{listenRef.off()}catch(e){}listenRef=null}
-  lastSeen={};
+  lastSeen={};playQ={};
 }
-function playChunk(id,val,me){
-  if(!S.mic||!G.running||!val||id===me||!val.d||!val.t)return;
+
+function onChunk(id,val,me){
+  if(!S.mic||!G.running||!val||id===me||!val.p||!val.t)return;
   if(lastSeen[id]&&val.t<=lastSeen[id])return;
-  if(Math.abs(Date.now()-val.t)>8000)return;
+  if(Math.abs(Date.now()-val.t)>7000)return;
   lastSeen[id]=val.t;
+  const ctx=ensureVoiceBus();if(!ctx)return;
   try{
-    const a=new Audio(val.d);
-    a.volume=Math.max(0.1,Math.min(1,+$('vol')?.value||0.7));
-    a.play().catch(()=>{});
+    const f32=b64I16ToF32(val.p);
+    if(!f32.length)return;
+    const sr=val.r||TARGET_SR;
+    const ab=ctx.createBuffer(1,f32.length,sr);
+    ab.getChannelData(0).set(f32);
+    const src=ctx.createBufferSource();
+    src.buffer=ab;
+    src.connect(voiceHP);
+    // Безшовна черга без накладань і тріску
+    const now=ctx.currentTime;
+    const startAt=Math.max(now+0.02,playQ[id]||0);
+    src.start(startAt);
+    playQ[id]=startAt+ab.duration;
+    speakingName=String(val.n||'Гравець').slice(0,12);
+    duckGame(true);
+    renderBtn();
   }catch(e){}
 }
 
@@ -4116,38 +4193,12 @@ function clearMine(){
 }
 
 function stopMic(){
-  on=false;
-  if(timer){clearInterval(timer);timer=null}
-  if(rec){try{if(rec.state!=='inactive')rec.stop()}catch(e){}rec=null}
+  on=false;localLevel=0;outBuf=[];
+  if(procNode){try{procNode.disconnect()}catch(e){}procNode.onaudioprocess=null;procNode=null}
+  if(srcNode){try{srcNode.disconnect()}catch(e){}srcNode=null}
   if(stream){for(const t of stream.getTracks())t.stop();stream=null}
   clearMine();
   renderBtn();
-}
-
-function startChunkRec(){
-  if(!on||!stream)return;
-  try{
-    const opts={audioBitsPerSecond:16000};
-    if(MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported('audio/webm;codecs=opus'))opts.mimeType='audio/webm;codecs=opus';
-    const r=new MediaRecorder(stream,opts);
-    rec=r;
-    const parts=[];
-    r.ondataavailable=e=>{if(e.data&&e.data.size>0)parts.push(e.data)};
-    r.onstop=()=>{
-      if(!parts.length||!on)return;
-      const blob=new Blob(parts,{type:r.mimeType||'audio/webm'});
-      if(blob.size>48000||!DV.db||!DV.net||!DV.net.room||!DV.P)return;
-      const fr=new FileReader();
-      fr.onloadend=()=>{
-        if(typeof fr.result==='string'&&DV.db&&DV.net&&DV.net.room&&DV.P){
-          DV.db.ref(`rooms/${DV.net.room}/v/${DV.P.id}`).set({d:fr.result,t:Date.now()}).catch(()=>{});
-        }
-      };
-      fr.readAsDataURL(blob);
-    };
-    r.start();
-    setTimeout(()=>{if(r.state==='recording')r.stop()},550);
-  }catch(e){}
 }
 
 async function startMic(){
@@ -4156,12 +4207,44 @@ async function startMic(){
     DV.notify('Браузер не підтримує мікрофон.');return;
   }
   try{
+    await Audio3D.init();
+    const ctx=ensureVoiceBus();if(!ctx)throw Error('AudioContext недоступний');
     stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
-    on=true;renderBtn();attachRx();
-    startChunkRec();
-    timer=setInterval(startChunkRec,620);
+    srcNode=ctx.createMediaStreamSource(stream);
+    procNode=ctx.createScriptProcessor(4096,1,1);
+    const silent=ctx.createGain();silent.gain.value=0;
+    const ratio=ctx.sampleRate/TARGET_SR;
+    outBuf=[];on=true;renderBtn();attachRx();
+    procNode.onaudioprocess=ev=>{
+      if(!on)return;
+      const inp=ev.inputBuffer.getChannelData(0);
+      // Простий якісний downsampling + вимірювання гучності
+      let sum=0;
+      for(let i=0;i<inp.length;i+=ratio){
+        const idx=Math.floor(i);
+        const s=inp[idx]||0;
+        outBuf.push(s);
+        sum+=s*s;
+      }
+      const rms=Math.sqrt(sum/Math.max(1,inp.length/ratio));
+      localLevel=rms;
+      if(rms>0.03)duckGame(true);
+      if(outBuf.length>=CHUNK_SAMPLES){
+        const chunk=outBuf.splice(0,CHUNK_SAMPLES);
+        let cSum=0;for(let i=0;i<chunk.length;i++)cSum+=chunk[i]*chunk[i];
+        const cRms=Math.sqrt(cSum/chunk.length);
+        // Шумовий поріг: не шлемо повну тишу в Firebase
+        if(cRms>0.012&&DV.db&&DV.net&&DV.net.room&&DV.P){
+          DV.db.ref(`rooms/${DV.net.room}/v/${DV.P.id}`).set({
+            p:f32ToB64I16(chunk),r:TARGET_SR,t:Date.now(),n:DV.P.nick||'Гравець'
+          }).catch(()=>{});
+        }
+      }
+      renderBtn();
+    };
+    srcNode.connect(procNode);procNode.connect(silent);silent.connect(ctx.destination);
   }catch(e){
-    DV.notify('Немає доступу до мікрофона: дозвольте у браузері.');
+    DV.notify('Немає доступу до мікрофона: дозвольте у браузері (потрібен HTTPS).');
     stopMic();
   }
 }
@@ -4171,14 +4254,12 @@ btn.onclick=e=>{
   if(on)stopMic();else startMic();
 };
 
-// Швидке перемикання клавішею V у бою (не спрацьовує у полях вводу)
 addEventListener('keydown',e=>{
   if(!S.mic||!G.running||G.over)return;
   if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'))return;
   if(e.code==='KeyV'&&!e.repeat){if(on)stopMic();else startMic()}
 });
 
-// Авто-синхронізація видимості й підключення до кімнати
 setInterval(()=>{
   syncBtn();
   if(S.mic&&G.running&&DV.net&&DV.net.on&&DV.net.room)attachRx();
@@ -4186,7 +4267,7 @@ setInterval(()=>{
 },400);
 
 const _showMenu=Game.showMenu;
-Game.showMenu=function(...a){stopMic();detachRx();const r=_showMenu.apply(this,a);syncBtn();return r};
+Game.showMenu=function(...a){stopMic();detachRx();duckGame(false);const r=_showMenu.apply(this,a);syncBtn();return r};
 renderBtn();
 })();
 </script>
